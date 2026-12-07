@@ -36,6 +36,8 @@ final class DramaHomePreloader {
     static final int BASIC_MAX_ENTRIES = 2;
     static final long PRELOAD_BYTES = 300L * 1024L;
     static final int MAX_COMPLETED = 64;
+    private static final long SNAPSHOT_RECHECK_MS = 30_000L;
+    private static final long RECHECK_SPACING_MS = 1_000L;
 
     private final CacheLoader mCacheLoader;
     private final Map<String, Entry> mEntries = new LinkedHashMap<>();
@@ -44,6 +46,7 @@ final class DramaHomePreloader {
     private final Runnable mTaskCompleted;
     private final Map<List<Object>, CacheLoader.Task.CacheSnapshot> mCompleted =
             new LinkedHashMap<>(MAX_COMPLETED, 0.75f, true);
+    private long mNextRecheckAtMs;
 
     private static final class Entry {
         DramaInfo info;
@@ -54,6 +57,8 @@ final class DramaHomePreloader {
         boolean unavailable;
         final long admittedAtMs = SystemClock.uptimeMillis();
         long submittedAtMs;
+        long checkedAtMs;
+        CacheLoader.Task.CacheSnapshot snapshot;
 
         Entry(DramaInfo info) {
             this.info = info;
@@ -95,8 +100,10 @@ final class DramaHomePreloader {
             // Basic mode counts completed entries too, so completion cannot expand this window.
             if (!enhanced && desired.size() >= limit) break;
         }
+        Map<String, DramaInfo> canSubmit = new LinkedHashMap<>(desired);
         if (enhanced && visible instanceof HomePreloadWindow window) {
-            for (DramaInfo info : window.forward) addDesired(desired, info);
+            for (DramaInfo info : window.forward) addDesired(canSubmit, info);
+            desired.putAll(canSubmit);
             // 后方只保留已有任务，不能新查入口或补发下载。
             for (DramaInfo info : window.backward) {
                 if (info != null && mEntries.containsKey(info.dramaId)) addDesired(desired, info);
@@ -107,11 +114,25 @@ final class DramaHomePreloader {
         int reserved = 0;
         for (DramaInfo info : desired.values()) {
             Entry entry = mEntries.get(info.dramaId);
-            if (entry != null && entry.unavailable && createSource(info) == null) {
+            if (!canSubmit.containsKey(info.dramaId) && entry != null) {
+                // Behind the viewport, retain an existing task without checking disk or resubmitting.
+                if (entry.finished || entry.unavailable) {
+                    planned.put(info.dramaId, info);
+                } else if (reserved < limit) {
+                    planned.put(info.dramaId, info);
+                    reserved++;
+                }
+            } else if (entry != null && entry.unavailable && createSource(info) == null) {
                 planned.put(info.dramaId, info);
             } else if (entry != null && entry.finished
                     && Objects.equals(entry.key, sourceKey(info, createSource(info)))) {
-                planned.put(info.dramaId, info);
+                if (reserved < limit && mCanStart.test(info.dramaId)) recheckSnapshot(entry);
+                if (entry.finished) {
+                    planned.put(info.dramaId, info);
+                } else if (reserved < limit) {
+                    planned.put(info.dramaId, info);
+                    reserved++;
+                }
             } else if (reserved < limit) {
                 planned.put(info.dramaId, info);
                 reserved++;
@@ -123,6 +144,10 @@ final class DramaHomePreloader {
         int pending = 0;
         for (DramaInfo info : planned.values()) {
             Entry existing = mEntries.get(info.dramaId);
+            if (!canSubmit.containsKey(info.dramaId)) {
+                if (existing != null && !existing.finished && !existing.unavailable) pending++;
+                continue;
+            }
             if (existing != null && existing.finished) {
                 // 原Feed被原地修改也要重建任务；不能只按剧目ID复用。
                 if (Objects.equals(existing.key, sourceKey(info, createSource(info)))) {
@@ -151,6 +176,19 @@ final class DramaHomePreloader {
         L.i(this, "homeWindow", "count=" + mEntries.size()
                 + " pending=" + pending + " limit=" + limit + " bytes=" + PRELOAD_BYTES
                 + " enhanced=" + enhanced);
+    }
+
+    private void recheckSnapshot(Entry entry) {
+        long now = SystemClock.uptimeMillis();
+        if (now < mNextRecheckAtMs || now - entry.checkedAtMs < SNAPSHOT_RECHECK_MS) return;
+        mNextRecheckAtMs = now + RECHECK_SPACING_MS;
+        entry.checkedAtMs = now;
+        if (entry.snapshot != null && entry.snapshot.isValid()) return;
+        mCompleted.remove(entry.key);
+        entry.finished = false;
+        entry.snapshot = null;
+        entry.source = null;
+        L.i(this, "homeWindow", "recheck=missingCache");
     }
 
     private static void addDesired(Map<String, DramaInfo> desired, DramaInfo info) {
@@ -246,6 +284,8 @@ final class DramaHomePreloader {
         if (cached != null) {
             if (cached.isValid()) {
                 entry.finished = true;
+                entry.snapshot = cached;
+                entry.checkedAtMs = SystemClock.uptimeMillis();
                 L.i(this, "homeWindow", "reuse=" + source.getMediaId());
                 return;
             }
@@ -265,6 +305,8 @@ final class DramaHomePreloader {
                     long finishedAtMs = SystemClock.uptimeMillis();
                     entry.finished = true;
                     CacheLoader.Task.CacheSnapshot snapshot = task.getCacheSnapshot();
+                    entry.snapshot = snapshot;
+                    entry.checkedAtMs = finishedAtMs;
                     if (snapshot != null) {
                         mCompleted.put(key, snapshot);
                         while (mCompleted.size() > MAX_COMPLETED) {

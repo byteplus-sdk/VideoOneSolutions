@@ -3,7 +3,6 @@
 
 package com.byteplus.vod.minidrama.scene.widgets.viewholder;
 
-import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -14,6 +13,7 @@ import androidx.annotation.NonNull;
 import com.byteplus.playerkit.player.playback.DisplayModeHelper;
 import com.byteplus.playerkit.player.playback.DisplayView;
 import com.byteplus.playerkit.player.playback.AdsPlaybackController;
+import com.byteplus.vod.minidrama.utils.PreparedEpisode;
 import com.byteplus.playerkit.player.playback.PlaybackController;
 import com.byteplus.playerkit.player.playback.VideoLayerHost;
 import com.byteplus.playerkit.player.playback.VideoView;
@@ -103,25 +103,14 @@ public class DramaEpisodeVideoViewHolder extends VideoViewHolder {
         final ViewItem item = items.get(position);
         L.d(this, "bind", position, item);
         this.videoItem = (VideoItem) item;
-        MediaSource mediaSource = videoView.getDataSource();
+        MediaSource previous = videoView.getDataSource();
+        MediaSource mediaSource = VideoItem.toMediaSource(videoItem);
         VideoViewExtras.updateExtra(videoView, videoItem);
-        if (mediaSource == null) {
-            mediaSource = VideoItem.toMediaSource(videoItem);
+        if (previous == null) {
             videoView.bindDataSource(mediaSource);
-        } else {
-            if (!TextUtils.equals(videoItem.getVid(), mediaSource.getMediaId())) {
-                videoView.stopPlayback();
-                mediaSource = VideoItem.toMediaSource(videoItem);
-                videoView.bindDataSource(mediaSource);
-            } else {
-                // vid is same
-                if (videoView.player() == null) {
-                    mediaSource = VideoItem.toMediaSource(videoItem);
-                    videoView.bindDataSource(mediaSource);
-                } else {
-                    // do nothing
-                }
-            }
+        } else if (!PreparedEpisode.samePlaybackRequest(previous, mediaSource)) {
+            videoView.stopPlayback();
+            videoView.bindDataSource(mediaSource);
         }
         VideoLayerHost layerHost = videoView.layerHost();
         DramaVideoCoverLayer videoCoverLayer;

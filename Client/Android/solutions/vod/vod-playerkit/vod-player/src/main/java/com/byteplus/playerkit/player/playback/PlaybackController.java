@@ -31,6 +31,7 @@ import com.byteplus.playerkit.utils.event.Dispatcher;
 import com.byteplus.playerkit.utils.event.Event;
 
 import java.lang.ref.WeakReference;
+import java.util.function.Function;
 
 /**
  * Session controller of playback.
@@ -161,6 +162,7 @@ public class PlaybackController {
     private final FirstFrameMonitor mFirstFrameMonitor;
 
     private Runnable mStartOnReadyCommand;
+    private Runnable mTakePlayerOnSurfaceReady;
 
     @MainThread
     public PlaybackController() {
@@ -259,6 +261,7 @@ public class PlaybackController {
         L.d(this, "unbind", mVideoView, mPlayer);
         Asserts.checkMainThread();
         mStartOnReadyCommand = null;
+        cancelDeferredStart();
         unbindPlayer(false);
         unbindVideoView();
     }
@@ -268,6 +271,7 @@ public class PlaybackController {
         L.d(this, "unbindPlayer");
         Asserts.checkMainThread();
         mStartOnReadyCommand = null;
+        cancelDeferredStart();
         unbindPlayer(false);
     }
 
@@ -306,6 +310,7 @@ public class PlaybackController {
 
     private void unbindVideoView() {
         if (mVideoView != null) {
+            cancelDeferredStart();
             L.d(this, "unbindVideoView", mVideoView);
             mVideoView.removeVideoViewListener(mSurfaceListener);
             VideoView toUnbind = mVideoView;
@@ -354,8 +359,38 @@ public class PlaybackController {
     }
 
     @MainThread
-    private void startPlayback(boolean startWhenPrepared) {
+    final void startPlaybackWhenSurfaceReady(@Nullable Function<MediaSource, Player> takePreparedPlayer) {
         Asserts.checkMainThread();
+        mStartOnReadyCommand = null;
+        cancelDeferredStart();
+        final VideoView view = mVideoView;
+        final MediaSource source = view == null ? null : view.getDataSource();
+        if (source == null) return;
+        view.setReuseSurface(true);
+        mTakePlayerOnSurfaceReady = () -> {
+            if (mVideoView != view || view.getDataSource() != source) {
+                cancelDeferredStart();
+                return;
+            }
+            Surface surface = view.getSurface();
+            if (surface == null || !surface.isValid()) return;
+            mTakePlayerOnSurfaceReady = null;
+            startPlayback(true, false, takePreparedPlayer);
+        };
+        // Keep the startup metric anchored to the request; Surface waiting is part of it.
+        mDispatcher.obtain(ActionStartPlayback.class, this).dispatch();
+        if (mTakePlayerOnSurfaceReady != null) mTakePlayerOnSurfaceReady.run();
+    }
+
+    @MainThread
+    private void startPlayback(boolean startWhenPrepared) {
+        startPlayback(startWhenPrepared, true, null);
+    }
+
+    private void startPlayback(boolean startWhenPrepared, boolean dispatchAction,
+                               @Nullable Function<MediaSource, Player> takePreparedPlayer) {
+        Asserts.checkMainThread();
+        cancelDeferredStart();
 
         final VideoView attachedView = mVideoView;
 
@@ -376,10 +411,12 @@ public class PlaybackController {
 
         attachedView.setReuseSurface(true);
 
-        if (startWhenPrepared) {
-            mDispatcher.obtain(ActionStartPlayback.class, this).dispatch();
-        } else {
-            mDispatcher.obtain(ActionPreparePlayback.class, this).dispatch();
+        if (dispatchAction) {
+            if (startWhenPrepared) {
+                mDispatcher.obtain(ActionStartPlayback.class, this).dispatch();
+            } else {
+                mDispatcher.obtain(ActionPreparePlayback.class, this).dispatch();
+            }
         }
 
         if (mPlayer != null) {
@@ -393,7 +430,14 @@ public class PlaybackController {
 
         final Player attachedPlayer;
         if (mPlayer == null) {
-            attachedPlayer = mPlayerPool.acquire(viewSource, mPlayerFactory);
+            Player prepared = takePreparedPlayer == null ? null : takePreparedPlayer.apply(viewSource);
+            if (prepared != null && (!(mPlayerPool instanceof DefaultPlayerPool pool)
+                    || !pool.adopt(viewSource, prepared))) {
+                prepared.release();
+                prepared = null;
+            }
+            if (prepared != null) prepared.putExtra(Player.EXTRA_SUPPRESS_PROGRESS_RECORDING, null);
+            attachedPlayer = prepared != null ? prepared : mPlayerPool.acquire(viewSource, mPlayerFactory);
             bindPlayer(attachedPlayer);
             // new player，media source is not bind yet
         } else {
@@ -504,6 +548,7 @@ public class PlaybackController {
     @MainThread
     public void pausePlayback() {
         Asserts.checkMainThread();
+        cancelDeferredStart();
 
         final Player player = mPlayer;
         if (player != null) {
@@ -542,6 +587,7 @@ public class PlaybackController {
         }
 
         if (mStartOnReadyCommand != null // startPlayback but surface not ready
+                || mTakePlayerOnSurfaceReady != null
                 || attachedPlayer != null
         ) {
             L.d(this, "stopPlayback");
@@ -550,6 +596,7 @@ public class PlaybackController {
 
             stopPlayer();
             mStartOnReadyCommand = null;
+            mTakePlayerOnSurfaceReady = null;
             unbindPlayer(true);
 
             L.d(this, "stopPlayback", "end");
@@ -559,6 +606,12 @@ public class PlaybackController {
     @MainThread
     protected void stopPlayer() {
 
+    }
+
+    private void cancelDeferredStart() {
+        if (mTakePlayerOnSurfaceReady == null) return;
+        mTakePlayerOnSurfaceReady = null;
+        mDispatcher.obtain(ActionStopPlayback.class, this).dispatch();
     }
 
     @Nullable
@@ -582,13 +635,21 @@ public class PlaybackController {
         }
 
         @Override
+        public void onVideoViewBindDataSource(MediaSource source) {
+            PlaybackController controller = controllerRef.get();
+            if (controller != null) controller.cancelDeferredStart();
+        }
+
+        @Override
         public void onSurfaceAvailable(Surface surface, int width, int height) {
             final PlaybackController controller = controllerRef.get();
             if (controller == null) return;
 
             L.d(controller, "onSurfaceAvailable", surface, width, height);
 
-            if (controller.mStartOnReadyCommand != null) {
+            if (controller.mTakePlayerOnSurfaceReady != null) {
+                controller.mTakePlayerOnSurfaceReady.run();
+            } else if (controller.mStartOnReadyCommand != null) {
                 controller.mStartOnReadyCommand.run();
             } else {
                 final Player player = controller.player();

@@ -41,18 +41,31 @@ public class DefaultPlayerPool implements PlayerPool {
     @NonNull
     private Player create(@NonNull MediaSource source, @NonNull Player.Factory factory) {
         Player player = factory.create(source);
+        final String key = key(source);
+        watchRelease(key, player);
+        mAcquiredPlayers.put(key, player);
+        return player;
+    }
+
+    // Register a privately prepared player without disturbing another playback owner.
+    boolean adopt(@NonNull MediaSource source, @NonNull Player player) {
+        final String key = key(source);
+        if (mAcquiredPlayers.putIfAbsent(key, player) != null) return false;
+        watchRelease(key, player);
+        return true;
+    }
+
+    private void watchRelease(String key, Player player) {
         player.addPlayerListener(new Dispatcher.EventListener() {
             @Override
             public void onEvent(Event event) {
                 if (event.code() == PlayerEvent.Action.RELEASE) {
                     Player p = event.owner(Player.class);
                     p.removePlayerListener(this);
-                    recycle(source);
+                    mAcquiredPlayers.remove(key, p);
                 }
             }
         });
-        mAcquiredPlayers.put(key(source), player);
-        return player;
     }
 
     @Override
@@ -72,13 +85,6 @@ public class DefaultPlayerPool implements PlayerPool {
             }
         }
         player.release();
-    }
-
-    private void recycle(@NonNull MediaSource source) {
-        Player o = mAcquiredPlayers.remove(key(source));
-        if (o != null) {
-            L.d(this, "recycle by player", source, o);
-        }
     }
 
     private String key(@NonNull MediaSource mediaSource) {

@@ -287,6 +287,9 @@ public interface Player {
     int FRAME_TYPE_VIDEO = 1;
     int FRAME_TYPE_AUDIO = 2;
 
+    /** An offscreen candidate must not write viewing progress before a controller owns it. */
+    String EXTRA_SUPPRESS_PROGRESS_RECORDING = "extra_suppress_progress_recording";
+
     interface Factory {
         class Default {
             private static Factory sInstance;

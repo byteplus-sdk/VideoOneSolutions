@@ -3,17 +3,18 @@
 
 package com.byteplus.vod.minidrama.utils;
 
+import android.os.Handler;
+import android.os.Looper;
 import android.text.TextUtils;
 
 import com.byteplus.playerkit.player.Player;
-import com.byteplus.playerkit.player.PlayerEvent;
 import com.byteplus.playerkit.player.cache.CacheLoader;
 import com.byteplus.playerkit.player.playback.PlayerPool;
 import com.byteplus.playerkit.player.source.MediaSource;
 import com.byteplus.playerkit.player.volcengine.VolcEngineStrategy;
 import com.byteplus.playerkit.player.volcengine.VolcScene;
-import com.byteplus.playerkit.utils.event.Dispatcher;
 import com.byteplus.vod.minidrama.remote.model.drama.DramaFeed;
+import com.byteplus.vod.minidrama.scene.settings.DramaSettings;
 import com.byteplus.vod.scenekit.data.model.VideoItem;
 import com.byteplus.vod.scenekit.data.model.ViewItem;
 
@@ -32,22 +33,24 @@ public final class MiniDramaVideoStrategy {
     public static final long PRELOAD_BYTES = 500L * 1024L;
     private static final int NEXT_EPISODE_OFFSET = 1;
     private static final int PRELOAD_START_OFFSET = 2;
+    private static final long RETRY_DELAY_MS = 1_000L;
 
-    private final Map<String, MediaSource> mPreloads = new LinkedHashMap<>();
+    private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private final Map<String, Preload> mPreloads = new LinkedHashMap<>();
+    private final PreparedEpisode mPrepared = new PreparedEpisode();
     private boolean mEnabled;
-    private Player mPreRenderPlayer;
     private VideoItem mPreRenderItem;
-    private final Dispatcher.EventListener mPreRenderListener = event -> {
-        if (event.owner(Player.class) != mPreRenderPlayer) return;
-        if (event.code() == PlayerEvent.Info.VIDEO_RENDERING_START_BEFORE_START) {
-            L.i(this, "detailWindow", "frameReady=" + mPreRenderItem.getVid());
-        } else if (event.code() == PlayerEvent.State.PREPARED) {
-            L.i(this, "detailWindow", "prepared=" + mPreRenderItem.getVid());
-        } else if (event.code() == PlayerEvent.State.ERROR) {
-            L.w(this, "detailWindow", "prerenderFailed");
-            releasePreRender();
+
+    private static final class Preload {
+        final VideoItem item;
+        MediaSource source;
+        int attempts;
+        Runnable retry;
+
+        Preload(VideoItem item) {
+            this.item = item;
         }
-    };
+    }
 
     public void resume() {
         mEnabled = true;
@@ -65,6 +68,15 @@ public final class MiniDramaVideoStrategy {
         }
     }
 
+    public Player takePrepared(MediaSource source) {
+        if (!mEnabled || mPreRenderItem == null || !TextUtils.equals(source.getMediaId(), mPreRenderItem.getVid())) {
+            return null;
+        }
+        Player player = mPrepared.take(source, null);
+        releasePreRender();
+        return player;
+    }
+
     public void update(List<ViewItem> pageItems, int position, Player currentPlayer) {
         if (!mEnabled) return;
         VideoItem current = position >= 0 && position < pageItems.size()
@@ -72,14 +84,6 @@ public final class MiniDramaVideoStrategy {
         if (!playable(current)) {
             clearWindow();
             return;
-        }
-        // 在实际播放器被 PlaybackController 接管后才移交，页面退出不会遗留孤立实例。
-        // Transfer ownership only after PlaybackController acquires the same player.
-        if (currentPlayer != null && currentPlayer == mPreRenderPlayer) {
-            L.i(this, "detailWindow", "handoff=" + current.getVid());
-            mPreRenderPlayer.removePlayerListener(mPreRenderListener);
-            mPreRenderPlayer = null;
-            mPreRenderItem = null;
         }
         List<VideoItem> episodes = VideoItemHelper.findVideoItems(pageItems);
         int currentIndex = episodes.indexOf(current);
@@ -99,29 +103,25 @@ public final class MiniDramaVideoStrategy {
             }
         }
         for (String id : new ArrayList<>(mPreloads.keySet())) {
-            if (!desired.containsKey(id) || VideoItem.get(mPreloads.get(id)) != desired.get(id)) {
+            if (mPreloads.get(id).item != desired.get(id)) {
                 removePreload(id);
             }
         }
         // 先取消下一集的数据任务，再 prepare，两个集合始终互斥。
         // Cancel the next episode's data task before prepare to keep both sets disjoint.
-        prepareNext(playable(next) && !TextUtils.equals(next.getVid(), current.getVid()) ? next : null);
-        CacheLoader loader = CacheLoader.Default.get();
-        if (loader != null) {
+        // Surface 还未就绪时，保留当前集候选，不提前拿下一集覆盖它。
+        // Keep the matching candidate while the current view is waiting for its Surface.
+        if (currentPlayer != null || mPreRenderItem == null
+                || !TextUtils.equals(mPreRenderItem.getVid(), current.getVid())) {
+            prepareNext(!DramaSettings.isAdsEnabled() && playable(next)
+                    && !TextUtils.equals(next.getVid(), current.getVid()) ? next : null);
+        }
+        if (CacheLoader.Default.get() != null) {
             for (VideoItem item : desired.values()) {
                 if (mPreloads.containsKey(item.getVid())) continue;
-                MediaSource source = VideoItem.toMediaSource(item);
-                source.putExtra(CacheLoader.Task.EXTRA_PRELOAD_SIZE_IN_BYTES, PRELOAD_BYTES);
-                mPreloads.put(item.getVid(), source);
-                L.i(this, "detailWindow", "preload=" + item.getVid() + " bytes=" + PRELOAD_BYTES);
-                loader.preload(source, new CacheLoader.Task.Listener.Adapter() {
-                    @Override
-                    public void onError(CacheLoader.Task task, IOException error) {
-                        if (mPreloads.get(item.getVid()) == source) {
-                            L.w(MiniDramaVideoStrategy.this, "detailWindow", "preloadFailed=" + item.getVid());
-                        }
-                    }
-                });
+                Preload task = new Preload(item);
+                mPreloads.put(item.getVid(), task);
+                submit(task);
             }
         }
         L.i(this, "detailWindow", "current=" + current.getVid()
@@ -129,28 +129,46 @@ public final class MiniDramaVideoStrategy {
                 + " preloads=" + mPreloads.keySet() + " bytes=" + PRELOAD_BYTES);
     }
 
+    private void submit(Preload preload) {
+        CacheLoader loader = CacheLoader.Default.get();
+        if (loader == null || !mEnabled || !playable(preload.item)) return;
+        String vid = preload.item.getVid();
+        if (mPreloads.get(vid) != preload) return;
+        MediaSource source = VideoItem.toMediaSource(preload.item);
+        source.putExtra(CacheLoader.Task.EXTRA_PRELOAD_SIZE_IN_BYTES, PRELOAD_BYTES);
+        preload.source = source;
+        final int attempt = ++preload.attempts;
+        L.i(this, "detailWindow", "preload=" + vid + " bytes=" + PRELOAD_BYTES + " attempt=" + attempt);
+        loader.preload(source, new CacheLoader.Task.Listener.Adapter() {
+            @Override
+            public void onError(CacheLoader.Task task, IOException error) {
+                mHandler.post(() -> {
+                    if (mPreloads.get(vid) != preload || preload.attempts != attempt
+                            || preload.source == null) return;
+                    preload.source = null;
+                    L.w(MiniDramaVideoStrategy.this, "detailWindow", "preloadFailed=" + vid + " attempt=" + attempt);
+                    if (attempt != 1) return;
+                    preload.retry = () -> {
+                        preload.retry = null;
+                        submit(preload);
+                    };
+                    mHandler.postDelayed(preload.retry, RETRY_DELAY_MS);
+                });
+            }
+        });
+    }
+
     private void prepareNext(VideoItem next) {
-        if (next == mPreRenderItem && mPreRenderPlayer != null
-                && !mPreRenderPlayer.isReleased() && !mPreRenderPlayer.isError()) return;
-        releasePreRender();
-        if (next == null) return;
-        MediaSource source = VideoItem.toMediaSource(next);
-        // 不接管其他页面或小窗已经持有的播放器。
-        // Do not take ownership of a player already held by another page or mini-player.
-        if (PlayerPool.DEFAULT.get(source) != null) return;
-        mPreRenderItem = next;
-        mPreRenderPlayer = PlayerPool.DEFAULT.acquire(source, Player.Factory.Default.get());
-        mPreRenderPlayer.addPlayerListener(mPreRenderListener);
-        mPreRenderPlayer.setStartWhenPrepared(false);
-        L.i(this, "detailWindow", "prepare=" + next.getVid());
-        try {
-            // 默认 TextureRender 提供离屏输出。prepare 的流量不受 500 KiB 限制。
-            // Default TextureRender supports offscreen output; prepare is not limited to 500 KiB.
-            mPreRenderPlayer.prepare(source);
-        } catch (IllegalStateException error) {
+        if (next == null) {
             releasePreRender();
-            L.w(this, "detailWindow", "prepareFailed");
+            return;
         }
+        MediaSource source = VideoItem.toMediaSource(next);
+        if (PlayerPool.DEFAULT.get(source) != null) {
+            releasePreRender();
+            return;
+        }
+        mPreRenderItem = mPrepared.prepare(source, null) ? next : null;
     }
 
     private static VideoItem at(List<VideoItem> items, int index) {
@@ -163,22 +181,19 @@ public final class MiniDramaVideoStrategy {
     }
 
     private void removePreload(String id) {
-        MediaSource source = mPreloads.remove(id);
+        Preload preload = mPreloads.remove(id);
+        if (preload == null) return;
+        if (preload.retry != null) mHandler.removeCallbacks(preload.retry);
         CacheLoader loader = CacheLoader.Default.get();
-        if (source != null && loader != null) {
-            loader.stopTask(source);
+        if (preload.source != null && loader != null) {
+            loader.stopTask(preload.source);
             L.i(this, "detailWindow", "remove=" + id);
         }
     }
 
     private void releasePreRender() {
-        Player player = mPreRenderPlayer;
-        mPreRenderPlayer = null;
         mPreRenderItem = null;
-        if (player != null) {
-            player.removePlayerListener(mPreRenderListener);
-            PlayerPool.DEFAULT.recycle(player);
-        }
+        mPrepared.close();
     }
 
     private void clearWindow() {

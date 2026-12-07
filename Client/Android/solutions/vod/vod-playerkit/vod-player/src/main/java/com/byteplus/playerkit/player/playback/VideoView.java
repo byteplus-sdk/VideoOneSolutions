@@ -36,6 +36,7 @@ import com.byteplus.playerkit.utils.event.Event;
 
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Function;
 
 /**
  * <P> The official video display view of PlayerKit SDK. {@code VideoView} wrap the android
@@ -578,6 +579,20 @@ public class VideoView extends RatioFrameLayout implements Dispatcher.EventListe
      * @see PlaybackController#startPlayback()
      */
     public final void startPlayback() {
+        startPlayback(false, null);
+    }
+
+    /**
+     * Wait for the current Surface before taking a privately prepared player, or starting normally.
+     * The supplier may transfer ownership of one player, and must return null for a mismatched source.
+     */
+    public final void startPlaybackWhenSurfaceReady(
+            @Nullable Function<MediaSource, Player> takePreparedPlayer) {
+        startPlayback(true, takePreparedPlayer);
+    }
+
+    private void startPlayback(boolean waitForSurface,
+                               @Nullable Function<MediaSource, Player> takePreparedPlayer) {
         if (mController == null) return;
 
         final String reason = interceptPlaybackAction(interceptor -> interceptor.onVideoViewInterceptStartPlayback(VideoView.this));
@@ -589,7 +604,11 @@ public class VideoView extends RatioFrameLayout implements Dispatcher.EventListe
             return;
         }
 
-        mController.startPlayback();
+        if (waitForSurface) {
+            mController.startPlaybackWhenSurfaceReady(takePreparedPlayer);
+        } else {
+            mController.startPlayback();
+        }
     }
 
     /**

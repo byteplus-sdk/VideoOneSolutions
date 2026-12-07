@@ -1151,6 +1151,7 @@ public class AVPlayer extends ExtraObject implements Player {
     }
 
     private void recordProgress() {
+        if (Boolean.TRUE.equals(getExtra(EXTRA_SUPPRESS_PROGRESS_RECORDING, Boolean.class))) return;
         final MediaSource mediaSource = mMediaSource;
         if (mediaSource == null) return;
         if (isInPlaybackState() && !isCompleted() || isError()) {

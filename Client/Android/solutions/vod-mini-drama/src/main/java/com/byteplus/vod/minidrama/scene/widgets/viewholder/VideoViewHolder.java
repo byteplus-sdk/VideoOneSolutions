@@ -106,7 +106,6 @@ public abstract class VideoViewHolder extends ViewHolder {
     private void actionPause() {
         final VideoView videoView = videoView();
         if (videoView == null) return;
-        if (videoView.player() == null) return;
 
         L.d(this, "actionPause", getBindingAdapterPosition());
         videoView.pausePlayback();
@@ -115,7 +114,6 @@ public abstract class VideoViewHolder extends ViewHolder {
     private void actionStop() {
         final VideoView videoView = videoView();
         if (videoView == null) return;
-        if (videoView.player() == null) return;
 
         L.d(this, "actionStop", getBindingAdapterPosition());
         videoView.stopPlayback();

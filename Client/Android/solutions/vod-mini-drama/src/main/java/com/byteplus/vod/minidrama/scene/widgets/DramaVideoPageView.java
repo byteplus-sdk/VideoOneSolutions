@@ -14,6 +14,7 @@ import androidx.lifecycle.LifecycleOwner;
 import androidx.viewpager2.widget.ViewPager2;
 
 import com.byteplus.playerkit.player.Player;
+import com.byteplus.playerkit.player.playback.AdsPlaybackController;
 import com.byteplus.playerkit.player.playback.PlaybackController;
 import com.byteplus.playerkit.player.playback.VideoView;
 import com.byteplus.playerkit.utils.event.Dispatcher;
@@ -328,7 +329,16 @@ public class DramaVideoPageView implements LifecycleEventObserver, Dispatcher.Ev
             // start current
             if (viewHolder != null) {
                 mStrategy.beforePlay(VideoItemHelper.findVideoItem(adapterItem));
-                viewHolder.executeAction(ViewHolderAction.ACTION_PLAY);
+                if (viewHolder instanceof DramaEpisodeVideoViewHolder videoHolder
+                        && !(videoHolder.videoView().controller() instanceof AdsPlaybackController)) {
+                    videoHolder.videoView().startPlaybackWhenSurfaceReady(source -> {
+                        // Recalculate the window after the delayed start has taken (or declined) the candidate.
+                        schedulePreloadWindow();
+                        return mStrategy.takePrepared(source);
+                    });
+                } else {
+                    viewHolder.executeAction(ViewHolderAction.ACTION_PLAY);
+                }
                 updatePreloadWindow();
             }
         }
