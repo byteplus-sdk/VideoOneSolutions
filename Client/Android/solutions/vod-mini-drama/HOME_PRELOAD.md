@@ -3,6 +3,9 @@
 示例使用 TTSDK 1.51.200.7，沿用工程现有 BytePlus 公网 Maven。
 The sample uses TTSDK 1.51.200.7 from the existing BytePlus public Maven repository.
 
+For a deep link to one episode and bounded waiting for its VideoModel, see
+[the deep-link playback example](DEEPLINK_PLAYBACK.md).
+
 **增强滑动窗口默认关闭。** 关闭时，所有可见列表停止后仅准备当前可见的前2个有效入口，
 不扩展前后排，完成后不继续扩大同一窗口。开启后，才使用下述9项速度滑动窗口。
 预计可改善首页进入播放的整体首帧，冷启动首次进入的收益可能更明显；
